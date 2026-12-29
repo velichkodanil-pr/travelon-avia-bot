@@ -163,3 +163,15 @@ travelon-avia-bot/
 │  └─ logger.js
 ├─ Dockerfile · railway.json · .env.example · README.md
 ```
+
+## Журнал заявок: стара і нова версія (29.12.2026)
+
+Версію журналу travelon.to вмикає налаштування **акаунта** (кнопки «New Version» / «Switch to the old version»). У новій
+сторінка `/book/bundle/index` — порожня оболонка без форми фільтра. Тому:
+
+- форма є — бот читає сторінку, як завжди, і звіряє її першу сторінку з JSON (`GET /book/bundle/index_data`): рядок
+  `[journal] …: page 50 = JSON 50` у лозі. `JOURNAL_SHADOW=false` вимикає звірку;
+- форми немає — бот сам переходить на JSON (`src/journal.js`, однаковий в avia, transfer і accounting).
+
+Чат заявки живе під внутрішнім `id`, а не під номером: у ~1 % заявок вони різні (номер 76614 = id 76654), і чат за номером —
+порожня заглушка. Бот бере `id` зі списку (`BundleIds`); журнали бота й таблиці, як і раніше, — за номером.

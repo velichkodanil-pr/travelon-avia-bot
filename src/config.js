@@ -27,6 +27,9 @@ export const config = {
   baseUrl: (process.env.TRAVELON_BASE_URL || 'https://travelon.to').replace(/\/$/, ''),
   loginUrl: process.env.TRAVELON_LOGIN_URL || 'https://travelon.to/admin/users/sign_in',
   requestsUrl: process.env.TRAVELON_REQUESTS_URL || 'https://travelon.to/book/bundle/index',
+  // The orders journal has an old and a new version (a setting of the account). The bot reads the old page while it is
+  // there and the journal JSON when it is not; `true` = compare the two on the old one, a log line per filter.
+  journalShadow: bool(process.env.JOURNAL_SHADOW, true),
 
   // --- behaviour ---
   dryRun: bool(process.env.DRY_RUN, true),

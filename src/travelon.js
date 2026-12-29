@@ -10,6 +10,8 @@ import path from 'node:path';
 import { chromium } from 'playwright';
 import { config, sel, ALREADY_SENT_PATTERNS } from './config.js';
 import { log } from './logger.js';
+import { readJournal, journalOptions, compareRows, BundleIds, LIST_PAGE } from './journal.js';
+import { shiftDmy } from './journal.js';
 
 export function todayISOInTz(tz) {
   return new Intl.DateTimeFormat('en-CA', {
@@ -246,6 +248,9 @@ export class AviaClient {
     this.browser = null;
     this.context = null;
     this.page = null;
+    this.listRows = null; // rows of the journal JSON; null = read the page
+    this.listPage = 1;
+    this.bundleIds = new BundleIds();
   }
 
   async init() {
@@ -420,6 +425,55 @@ export class AviaClient {
     await this.page.waitForTimeout(300);
   }
 
+  // --- the orders journal: page or JSON (src/journal.js) ---------------------
+
+  // Cookies of the browser session, no page involved.
+  async journalJson(url) {
+    const r = await this.context.request.get(url, { headers: { Accept: 'application/json' }, timeout: 90000 });
+    return { status: r.status(), json: await r.json().catch(() => null) };
+  }
+
+  // Is the old list (its filter form) on the current page? Without it the account has the new journal.
+  async hasListForm() {
+    return (await this.page.locator(sel.requests.statusSelect).count().catch(() => 0)) > 0;
+  }
+
+  // The new journal is on: rows of the filter come from the JSON, scanRows() / goTo…Page() serve them page by page.
+  async useJournal(filters, label, max = 1000) {
+    if (!this.journalNoted) log.warn('[journal] no filter form on the list page (new journal version) — reading the journal JSON.');
+    this.journalNoted = true;
+    this.listRows = await readJournal((u) => this.journalJson(u), config.baseUrl, filters, { max });
+    this.listPage = 1;
+    log.info(`[journal] ${label}: ${this.listRows.length} row(s) from the JSON`);
+  }
+
+  // The old page is on: check its first page against the JSON, log one line. Never breaks the scan.
+  async shadowJournal(filters, label, { keep, rows } = {}) {
+    if (!config.journalShadow) return;
+    try {
+      const page = rows || (await this.scanRows());
+      const json = await readJournal((u) => this.journalJson(u), config.baseUrl, filters, { max: LIST_PAGE + 15 });
+      const r = compareRows(page, json, { keep });
+      log[r.same ? 'info' : 'warn'](`[journal] ${label}: ${r.text}`);
+    } catch (e) {
+      log.warn(`[journal] ${label}: JSON not compared — ${e.message}`);
+    }
+  }
+
+  // A page with the chat drawer. It is part of the site's layout; the list page is the usual one, the booking's own page
+  // the reserve (in case the new journal comes without it).
+  async openChatPage(id) {
+    const ready = () =>
+      this.page.evaluate(() => !!(window.EventBus && typeof window.EventBus.emit === 'function')).catch(() => false);
+    if (/\/book\/bundle\/index/.test(this.page.url()) && (await ready())) return;
+    await this.page.goto(config.requestsUrl, { waitUntil: 'domcontentloaded' });
+    await this.page.waitForTimeout(1200);
+    if (await ready()) return;
+    log.warn(`${id}: no chat on the list page — opening it from the booking page.`);
+    await this.page.goto(this.editUrl(id), { waitUntil: 'domcontentloaded' });
+    await this.page.waitForTimeout(1500);
+  }
+
   // True when the current page is the requests list WITH its filter form.
   async hasFilterForm() {
     if (!/\/book\/bundle\/index/.test(this.page.url())) return false;
@@ -446,7 +500,14 @@ export class AviaClient {
     );
   }
 
+  // Suppliers + statuses of the new journal (no form on the page), read once.
+  async formOptions() {
+    if (!this.options) this.options = await journalOptions((u) => this.journalJson(u), config.baseUrl);
+    return this.options;
+  }
+
   async readPartnerOptions() {
+    if (!(await this.hasListForm())) return (await this.formOptions()).suppliers;
     return await this.page
       .locator(`${sel.requests.partnerSelect} option`)
       .evaluateAll((os) =>
@@ -474,6 +535,7 @@ export class AviaClient {
 
   // filter[status_ids][] options -> [{ value, label }].
   async readStatusOptions() {
+    if (!(await this.hasListForm())) return (await this.formOptions()).statuses;
     return (
       (await this.page
         .locator(`${sel.requests.statusSelect} option`)
@@ -502,6 +564,24 @@ export class AviaClient {
   // mismatch it retries once from a fresh page, then fails the supplier scan
   // (never scans a wrong or unfiltered list).
   async applySupplierFilter(partnerId, statusIds) {
+    this.listRows = null;
+    // Bookings of today / yesterday are wanted; the JSON gets a day of margin.
+    const today = todayISOInTz(config.tz).split('-').reverse().join('.');
+    const filters = { partner_id: partnerId, status_ids: statusIds, from_order: shiftDmy(today, -2), to_order: today };
+    if (!(await this.hasFilterForm())) {
+      await this.page.goto(config.requestsUrl, { waitUntil: 'domcontentloaded' });
+      await this.page.waitForTimeout(1200);
+      if (!(await this.hasListForm())) {
+        await this.useJournal(filters, `partner ${partnerId}`);
+        return;
+      }
+    }
+    await this.applySupplierFilterOnPage(partnerId, statusIds);
+    const recent = [0, -1].map((n) => shiftDmy(today, n));
+    await this.shadowJournal(filters, `partner ${partnerId}`, { keep: (r) => recent.includes(String(r.bookingDate).slice(0, 10)) });
+  }
+
+  async applySupplierFilterOnPage(partnerId, statusIds) {
     for (let attempt = 1; attempt <= 2; attempt++) {
       if (attempt > 1 || !(await this.hasFilterForm())) {
         await this.page.goto(config.requestsUrl, { waitUntil: 'domcontentloaded' });
@@ -559,7 +639,11 @@ export class AviaClient {
   // Status = text before the room-status marker ("Room status" in the EN UI,
   // "Статус кімнати" in the UK UI) — the innermost cell holding the marker.
   async scanRows() {
-    return await this.page
+    if (this.listRows) {
+      const rows = this.listRows.slice((this.listPage - 1) * LIST_PAGE, this.listPage * LIST_PAGE);
+      return this.bundleIds.learn(rows.map((r) => ({ ...r, status: r.statusName })));
+    }
+    const rows = await this.page
       .locator(sel.requests.resultRows)
       .evaluateAll(
         (trs, markerSrc) => {
@@ -574,15 +658,21 @@ export class AviaClient {
             // "Date of request" (booking date) is column index 6 (direct cells).
             const bm = cells[6] ? norm(cells[6].innerText).match(/\d{2}\.\d{2}\.\d{4}/) : null;
             const bookingDate = bm ? bm[0] : '';
-            return { text, status, bookingDate };
+            const bid = tr.querySelector('input[name="bundle_ids[]"]');
+            return { text, status, bookingDate, ...(bid ? { bundleId: bid.value } : {}) };
           });
         },
         ROW_STATUS_MARKER_RE.source
       )
       .catch(() => []);
+    return this.bundleIds.learn(rows);
   }
 
   async goToPage(page) {
+    if (this.listRows) {
+      this.listPage = page;
+      return;
+    }
     await this.page
       .goto(`${config.requestsUrl}?page=${page}`, { waitUntil: 'domcontentloaded' })
       .catch(() => {});
@@ -601,16 +691,7 @@ export class AviaClient {
   }
 
   async openChat(id) {
-    const onList = async () =>
-      /\/book\/bundle\/index/.test(this.page.url()) &&
-      (await this.page
-        .evaluate(() => !!(window.EventBus && typeof window.EventBus.emit === 'function'))
-        .catch(() => false));
-
-    if (!(await onList())) {
-      await this.page.goto(config.requestsUrl, { waitUntil: 'domcontentloaded' });
-      await this.page.waitForTimeout(1200);
-    }
+    await this.openChatPage(id);
     if (await this.chatPanelVisible()) {
       await this.page.keyboard.press('Escape').catch(() => {});
       await this.page.waitForTimeout(400);
@@ -625,7 +706,7 @@ export class AviaClient {
           return true;
         }
         return false;
-      }, Number(id))
+      }, Number(this.bundleIds.of(id)))
       .catch(() => false);
 
     if (!opened) {
@@ -656,7 +737,8 @@ export class AviaClient {
   async chatShowsId(id) {
     const panel = await this.firstExisting(sel.chat.panel, { timeout: 300 });
     if (!panel || !(await panel.isVisible().catch(() => false))) return false;
-    return textHasId(await panel.innerText().catch(() => ''), id);
+    const text = await panel.innerText().catch(() => '');
+    return textHasId(text, id) || textHasId(text, this.bundleIds.of(id));
   }
 
   // THIS booking's chat history straight from the server: the JSON feed the
@@ -682,7 +764,7 @@ export class AviaClient {
         } catch (e) {
           return { ok: false, status: 0, error: String(e), messages: [] };
         }
-      }, Number(id))
+      }, Number(this.bundleIds.of(id)))
       .catch((e) => ({ ok: false, status: 0, error: String(e), messages: [] }));
   }
 
@@ -859,7 +941,7 @@ export class AviaClient {
             return { ok: false, status: 0, error: String(e) };
           }
         },
-        { bundleId, message, forAdmin: audience === 'administrators', deptId, typeId }
+        { bundleId: this.bundleIds.of(bundleId), message, forAdmin: audience === 'administrators', deptId, typeId }
       )
       .catch((e) => ({ ok: false, status: 0, error: String(e) }));
     const sent = Boolean(res && res.ok && res.status >= 200 && res.status < 300);
